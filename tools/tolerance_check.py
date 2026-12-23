@@ -9,10 +9,14 @@ Implements the band types described in docs/02-numeric-tolerances.md:
     interval   low <= answer <= high
     set        answer is an exact member of values
 
-Spec-validation mode: omit --answer (or use "answer": null in batch mode)
-to validate the spec structure only — useful for CI and packaging checks.
+Spec-validation mode checks a definition without scoring an answer. Omit
+--answer for a single check. In batch mode, omit the answer field or set it
+to null. The batch score counts only answers reported as PASS or FAIL.
 
-Exit codes: 0 = pass, 1 = fail, 2 = usage/spec error.
+Single and batch checks exit 0 if all checks pass, 1 if an answer fails, and
+2 for invalid input or an empty batch. Input errors take precedence.
+Use --compare LEFT RIGHT to report outcomes for the same IDs in two JSONL
+files. A valid comparison exits 0. Invalid input or no shared scores exits 2.
 
 Usage:
     python tools/tolerance_check.py \
@@ -29,7 +33,12 @@ Usage:
 
 import argparse
 import json
+import math
 import sys
+from collections import Counter
+from decimal import (MAX_EMAX, MAX_PREC, MIN_EMIN, ROUND_FLOOR, ROUND_UP,
+                     Context, Decimal, InvalidOperation, Underflow)
+from typing import NamedTuple
 
 VALID_TYPES = {"absolute", "relative", "points", "interval", "set"}
 REQUIRED_KEYS = {
@@ -41,106 +50,266 @@ REQUIRED_KEYS = {
 }
 
 
+def load_numeric_json(text):
+    """Keep the decimal digits of JSON fractions and scientific notation."""
+    try:
+        return json.loads(text, parse_float=Decimal)
+    except InvalidOperation as e:
+        raise ValueError("decimal exponent is out of range") from e
+
+
+def _decimal(value):
+    # Direct Python callers may already have floats. Use their decimal spelling.
+    return Decimal(str(value)) if isinstance(value, float) else Decimal(value)
+
+
+def _finite_number(value) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return False
+    number = _decimal(value)
+    # Preserve the CLI's existing finite float range check for overflow.
+    return number.is_finite() and math.isfinite(number)
+
+
 def spec_problems(spec) -> list:
-    """Return a list of structural problems with a tolerance spec."""
+    """Validate the values as well as the shape of a tolerance spec."""
     if not isinstance(spec, dict):
         return [f"spec must be an object, got {type(spec).__name__}"]
     t = spec.get("type")
-    if t not in VALID_TYPES:
+    if not isinstance(t, str) or t not in VALID_TYPES:
         return [f"unknown tolerance type: {t!r}"]
     missing = [k for k in REQUIRED_KEYS[t] if k not in spec]
-    return [f"spec type '{t}' requires '{k}'" for k in missing]
-
-
-
-def check_one(expected: float, spec: dict, answer: float) -> dict:
-    """Return {'pass': bool, 'diff': float, 'band': str} for a single answer."""
-    t = spec.get("type")
-    if t == "absolute":
-        diff = abs(expected - answer)
-        ok = diff <= spec["value"]
-        band = f"|{expected} - {answer}| <= {spec['value']}"
-    elif t == "relative":
-        diff = abs(expected - answer)
-        limit = spec["value"] * abs(expected)
-        ok = diff <= limit
-        band = f"|{expected} - {answer}| <= {spec['value']}*|{expected}| ({limit:.6g})"
-    elif t == "points":
-        # Percentage POINTS: identical arithmetic to absolute, different intent.
-        # Kept as a distinct type so specs are self-documenting.
-        diff = abs(expected - answer)
-        ok = diff <= spec["value"]
-        band = f"|{expected} - {answer}| <= {spec['value']} pp"
+    if missing:
+        return [f"spec type '{t}' requires '{k}'" for k in missing]
+    if t in {"absolute", "relative", "points"}:
+        if not _finite_number(spec["value"]) or spec["value"] < 0:
+            return ["value must be a finite, non-negative number"]
     elif t == "interval":
-        low, high = spec["low"], spec["high"]
-        diff = 0.0 if low <= answer <= high else min(abs(answer - low), abs(answer - high))
+        if not all(_finite_number(spec[k]) for k in ("low", "high")):
+            return ["interval bounds must be finite numbers"]
+        if _decimal(spec["low"]) > _decimal(spec["high"]):
+            return ["interval low must not exceed high"]
+    elif t == "set":
+        values = spec["values"]
+        if not isinstance(values, list) or not values:
+            return ["values must be a non-empty list"]
+        if any(not isinstance(v, str) and not _finite_number(v) for v in values):
+            return ["set members must be strings or finite numbers"]
+    return []
+
+
+def _shift_exponent(value, places):
+    sign, digits, exponent = value.as_tuple()
+    return Decimal((sign, digits, exponent + places))
+
+
+def _distance(left, right, bound=Decimal(0)):
+    # The bound fits this precision. Rounding |left - right| away from zero
+    # therefore preserves <= bound, even across a huge gap in exponents.
+    # Keep enough additional digits for the public float-valued diff.
+    precision = max(len(bound.as_tuple().digits), sys.float_info.dig + 3)
+    ctx = Context(prec=precision, rounding=ROUND_UP, Emin=MIN_EMIN, Emax=MAX_EMAX)
+    if not left or not right:
+        return (left or right).copy_abs()
+    distance = ctx.subtract(left, right).copy_abs()
+    if ctx.flags[Underflow]:
+        # Near Decimal's minimum exponent, move both operands into the normal
+        # range before subtracting. Shifting the exponent keeps every digit.
+        shift = -max(left.adjusted(), right.adjusted())
+        distance = ctx.subtract(_shift_exponent(left, shift),
+                                _shift_exponent(right, shift)).copy_abs()
+        return _shift_exponent(distance, -shift)
+    return distance
+
+
+def check_one(expected, spec: dict, answer) -> dict:
+    """Return the verdict, an approximate float distance and the band description."""
+    problems = spec_problems(spec)
+    if problems:
+        raise ValueError("; ".join(problems))
+    expected = _parse_number(expected, "expected")
+    answer = _parse_number(answer, "answer")
+    t = spec.get("type")
+    if t in {"absolute", "relative", "points"}:
+        limit = _decimal(spec["value"])
+        band = f"|{expected} - {answer}| <= {limit}"
+        if t == "relative":
+            # At Decimal's smallest quantum all possible differences are
+            # multiples of that quantum, so round the inclusive bound down.
+            ctx = Context(prec=MAX_PREC, Emin=MIN_EMIN, Emax=MAX_EMAX, rounding=ROUND_FLOOR)
+            limit = ctx.multiply(limit, expected.copy_abs())
+            if not math.isfinite(limit):
+                raise ValueError("relative tolerance produces an out-of-range bound")
+            band += f"*|{expected}| ({limit})"
+        elif t == "points":
+            band += " pp"
+        diff = _distance(expected, answer, limit)
+        ok = diff <= limit
+    elif t == "interval":
+        low, high = _decimal(spec["low"]), _decimal(spec["high"])
         ok = low <= answer <= high
+        diff = _distance(answer, min(max(answer, low), high))
         band = f"{low} <= {answer} <= {high}"
     elif t == "set":
         values = spec["values"]
-        try:
-            ok = answer in values
-        except TypeError:
-            ok = False
+        ok = any(answer == _decimal(v) for v in values if not isinstance(v, str))
         diff = 0.0
-        band = f"{answer} in {values}"
+        members = ", ".join(repr(v) if isinstance(v, str) else str(v) for v in values)
+        band = f"{answer} in [{members}]"
     else:
         raise ValueError(f"unknown tolerance type: {t!r}")
-    return {"pass": ok, "diff": diff, "band": band}
+    return {"pass": ok, "diff": float(diff), "band": band}
 
 
-def _parse_number(value, name: str) -> float:
+def _parse_number(value, name: str) -> Decimal:
+    if isinstance(value, bool):
+        raise ValueError(f"{name} must be numeric, not boolean")
     try:
-        return float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be numeric, got: {value!r}")
+        # float() enforces the existing operand syntax and overflow check.
+        # Construct the scoring value from the original token.
+        if math.isfinite(float(value)):
+            return _decimal(value)
+    except (TypeError, ValueError, InvalidOperation, OverflowError):
+        raise ValueError(f"{name} must be a finite number, got: {value!r}")
+    raise ValueError(f"{name} must be finite, got: {value!r}")
+
+
+def _score_row(item):
+    expected = _parse_number(item["expected"], "expected")
+    problems = spec_problems(item.get("spec"))
+    if problems:
+        return "BAD-SPEC", "; ".join(problems)
+    spec = item["spec"]
+    if item.get("answer") is None:
+        return "SPEC-OK", f"type={spec['type']} (definition only, no answer)"
+    result = check_one(expected, spec, item["answer"])
+    return ("PASS" if result["pass"] else "FAIL"), result["band"]
+
+
+def _batch_rows(lines):
+    for line_number, line in enumerate(lines, 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        item = None
+        try:
+            record = load_numeric_json(line)
+            if not isinstance(record, dict):
+                raise ValueError("each row must be a JSON object")
+            item = record
+            status, detail = _score_row(item)
+        except (KeyError, ValueError) as e:
+            status, detail = "ERROR", str(e)
+        yield line_number, item, status, detail
+
+
+class _ScoredSample(NamedTuple):
+    status: str
+    rule: tuple
+
+
+def _comparison_rule(item):
+    """Compare the fields used to score this ID, ignoring unrelated metadata."""
+    spec = item["spec"]
+    kind = spec["type"]
+    if kind == "interval":
+        return kind, spec["low"], spec["high"]
+    if kind == "set":
+        return kind, frozenset(spec["values"])
+    return kind, _parse_number(item["expected"], "expected"), spec["value"]
+
+
+def _read_comparison_file(path):
+    samples = {}
+    with open(path, encoding="utf-8") as lines:
+        for line_number, item, status, detail in _batch_rows(lines):
+            location = f"{path}:{line_number}"
+            if status in {"BAD-SPEC", "ERROR"}:
+                raise ValueError(f"{location}: {status}: {detail}")
+            sid = item.get("id")
+            if type(sid) is not int and not (isinstance(sid, str) and sid.strip()):
+                raise ValueError(f"{location}: supply a non-empty string or integer id")
+            if sid in samples:
+                raise ValueError(f"{location}: duplicate id {json.dumps(sid)}. "
+                                 "Keep one row per sample in each file.")
+            samples[sid] = (None if status == "SPEC-OK" else
+                            _ScoredSample(status, _comparison_rule(item)))
+    return samples
+
+
+def _compare(left_path, right_path):
+    left = _read_comparison_file(left_path)
+    right = _read_comparison_file(right_path)
+    ids = sorted(left.keys() | right.keys(), key=lambda sid: (isinstance(sid, str), sid))
+    common = [sid for sid in ids if left.get(sid) is not None and right.get(sid) is not None]
+    for sid in common:
+        if left[sid].rule != right[sid].rule:
+            raise ValueError(f"conflicting scoring rules for id {json.dumps(sid)}. "
+                             "Use the same scoring conditions for that sample in both files.")
+
+    print(f"Paired scores ({len(common)})")
+    for sid in common:
+        print(f"  {json.dumps(sid)}: left={left[sid].status} right={right[sid].status}")
+    for label, samples in (("Left", left), ("Right", right)):
+        missing = [sid for sid in ids if samples.get(sid) is None]
+        print(f"{label} missing scores ({len(missing)}): {json.dumps(missing)}")
+    if not common:
+        raise ValueError("no IDs scored in both files. Supply an answer for at least "
+                         "one matching id on each side.")
+    for label, samples in (("Left", left), ("Right", right)):
+        passed = sum(samples[sid].status == "PASS" for sid in common)
+        print(f"{label} paired: {passed}/{len(common)} passed")
 
 
 def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(
+        description=__doc__.splitlines()[0],
+        epilog="Batch scores count PASS and FAIL answers. Single and batch checks exit 0 "
+               "for successful checks, 1 for failed answers, or 2 for invalid input or an empty batch.")
     parser.add_argument("--expected", help="expected (gold) numeric value")
     parser.add_argument("--spec", help='tolerance spec JSON, e.g. {"type":"points","value":0.5}')
     parser.add_argument("--answer", help="the numeric answer under test")
-    parser.add_argument("--batch", action="store_true",
-                        help="read JSON lines {id, expected, spec, answer} from stdin")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--batch", action="store_true",
+                      help="read JSON lines {id, expected, spec, answer} from stdin. "
+                           "Omit answer or use null for definition checks. Blank "
+                           "lines and full-line # comments are ignored.")
+    mode.add_argument("--compare", nargs=2, metavar=("LEFT", "RIGHT"),
+                      help="compare two JSONL files on IDs scored in both. A valid "
+                           "paired report exits 0. Invalid input or no overlap exits 2.")
     args = parser.parse_args(argv)
 
+    if args.compare:
+        if any(arg is not None for arg in (args.expected, args.spec, args.answer)):
+            parser.error("--compare takes its expected values, rules and answers from the two files")
+        try:
+            _compare(*args.compare)
+        except (OSError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        return 0
+
     if args.batch:
-        failed = 0
-        total = 0
-        for line in sys.stdin:
-            line = line.strip()
-            if not line:
-                continue
-            item = json.loads(line)
-            total += 1
-            sid = item.get("id", "?")
-            try:
-                expected = _parse_number(item["expected"], "expected")
-            except (KeyError, ValueError) as e:
-                print(f"ERROR  {sid}: {e}")
-                failed += 1
-                continue
-            problems = spec_problems(item.get("spec"))
-            if problems:
-                print(f"BAD-SPEC  {sid}: " + "; ".join(problems))
-                failed += 1
-                continue
-            if item.get("answer") is None:
-                print(f"SPEC-OK  {sid}: type={item['spec']['type']} (definition only, no answer)")
-                continue
-            try:
-                r = check_one(expected, item["spec"], _parse_number(item["answer"], "answer"))
-            except ValueError as e:
-                print(f"ERROR  {sid}: {e}")
-                failed += 1
-                continue
-            status = "PASS" if r["pass"] else "FAIL"
-            if not r["pass"]:
-                failed += 1
-            print(f"{status}  {sid}: {r['band']}")
-        print(f"\n{total - failed}/{total} passed")
-        return 0 if failed == 0 else 1
+        counts = Counter()
+        for line_number, item, status, detail in _batch_rows(sys.stdin):
+            sid = item.get("id", "?") if item is not None else f"line {line_number}"
+            print(f"{status}  {sid}: {detail}")
+            counts[status] += 1
+        passed = counts["PASS"]
+        scored = passed + counts["FAIL"]
+        definitions = counts["SPEC-OK"]
+        errors = counts["ERROR"] + counts["BAD-SPEC"]
+        print()
+        if definitions or errors:
+            print(f"Definition-only checks passed: {definitions}")
+            print(f"Invalid records: {errors}")
+        print(f"{passed}/{scored} passed" if scored else "No answers scored")
+        if not (scored or definitions or errors):
+            print("error: batch contains no records", file=sys.stderr)
+            return 2
+        if errors:
+            return 2
+        return 1 if passed < scored else 0
 
     if not (args.expected and args.spec):
         parser.print_help()
@@ -148,8 +317,8 @@ def main(argv=None) -> int:
 
     try:
         expected = _parse_number(args.expected, "--expected")
-        spec = json.loads(args.spec)
-    except (ValueError, json.JSONDecodeError) as e:
+        spec = load_numeric_json(args.spec)
+    except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
 

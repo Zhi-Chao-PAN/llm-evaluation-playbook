@@ -47,7 +47,7 @@ tools/
   playbook_check.py            One-shot validator for a whole task package
   rubric_lint.py               Flags vague, unscoreable language in rubrics
   tolerance_check.py           Validates numeric answers against tolerance specs
-  test_tools.py                Unit tests for all three tools
+  test_tools.py                Regression tests for the tools and shipped example
 examples/
   synthetic-saas-analysis/     A fictional end-to-end package: spec, rubric,
                                reference answer, data CSVs, tolerance specs,
@@ -70,25 +70,85 @@ flowchart LR
 
 ## Quickstart
 
+Run these commands from the repository root with Python 3.8 or later. The
+tools and tests use only the standard library.
+
 ```bash
 # One-shot validation of a complete task package
-python tools/playbook_check.py examples/synthetic-saas-analysis
+python3 tools/playbook_check.py examples/synthetic-saas-analysis
 
-# Lint a rubric draft for vague language
-python tools/rubric_lint.py templates/rubric-template.md
+# Lint the example rubric (one warning, exit 0)
+python3 tools/rubric_lint.py examples/synthetic-saas-analysis/rubric_judge.md
 
 # Check a numeric answer against a tolerance spec
-python tools/tolerance_check.py --expected 4817500 \
+python3 tools/tolerance_check.py --expected 4817500 \
   --spec '{"type":"relative","value":0.02}' --answer 4890000
 
-# Batch mode (one JSON object per line) — see the demo answers in the example
-cat examples/synthetic-saas-analysis/answers_demo.jsonl | python tools/tolerance_check.py --batch
+# Validate the two rule definitions (No answers scored, exit 0)
+python3 tools/tolerance_check.py --batch < examples/synthetic-saas-analysis/tolerances_judge.json
 
-# Run the test suite
-python tools/test_tools.py
+# Run the CI regression suite, including the example batches and their expected exit codes
+python3 tools/test_tools.py
 ```
 
-No third-party dependencies — Python 3.8+ standard library only.
+The last answer in the demo deliberately exceeds the 2% MRR tolerance. Run
+the demo on its own to see `FAIL  T1-next-quarter-mrr-recheck`, followed by
+`2/3 passed` and exit status `1`.
+
+```bash
+python3 tools/tolerance_check.py --batch < examples/synthetic-saas-analysis/answers_demo.jsonl
+```
+
+Tolerance specifications require finite numeric bounds, non-negative tolerances,
+and ordered intervals (`low <= high`). Booleans, NaN and infinity are rejected.
+
+`--batch` reads one JSON object per line, skipping blank lines and full-line
+`#` comments. The final `N/M passed` line counts passing answers (`PASS`) out
+of all scored answers (`PASS` + `FAIL`). A missing or null `answer` requests
+a definition check (`SPEC-OK` if valid). A malformed row, invalid operand or
+invalid rule produces `ERROR` or `BAD-SPEC`, and processing continues. If any
+definitions pass or any records are invalid, the summary also reports
+`Definition-only checks passed: N` and `Invalid records: N`. When no answers
+were scored, the final line reads `No answers scored`.
+
+| Single or batch exit status | Meaning |
+|---|---|
+| `0` | All records are valid and every scored answer passes. A batch containing only valid definitions also succeeds. |
+| `1` | All records are valid and at least one scored answer fails. |
+| `2` | Invalid usage, input or rule, even if other answers pass or fail. A batch with zero records also exits `2`. |
+
+### Compare two runs on the same questions
+
+`--compare LEFT RIGHT` reads two UTF-8 JSONL files. Each row needs an `id`
+unique within its file. Use a nonempty string or a JSON integer (`1` and
+`"1"` are distinct). Rows scored on both sides must agree on the scoring
+conditions. The denominator for each paired pass rate is the number of IDs
+with a scored answer on both sides.
+
+```bash
+example_dir=$(mktemp -d)
+cat > "$example_dir/left.jsonl" <<'JSONL'
+{"id":"Q1","expected":1,"spec":{"type":"absolute","value":0},"answer":1}
+{"id":"Q2","expected":1,"spec":{"type":"absolute","value":0},"answer":0}
+{"id":"Q3","expected":1,"spec":{"type":"absolute","value":0},"answer":null}
+JSONL
+cat > "$example_dir/right.jsonl" <<'JSONL'
+{"id":"Q1","expected":1,"spec":{"type":"absolute","value":0},"answer":0}
+{"id":"Q3","expected":1,"spec":{"type":"absolute","value":0},"answer":1}
+JSONL
+python3 tools/tolerance_check.py --compare "$example_dir/left.jsonl" "$example_dir/right.jsonl"
+```
+
+Each run passes 1/2 when scored separately. Only Q1 has two scored answers,
+so the paired results are 1/1 on the left and 0/1 on the right. To find
+missing answers, the checker considers every ID seen in either file. Q2 has
+no row on the right, and Q3 has a null answer on the left. Omitting `answer`
+also counts as missing. An observed ID with no scored answer on either side
+appears in both lists.
+
+A valid comparison exits `0` even when answers fail. Duplicate IDs, invalid
+input, conflicting scoring conditions, or zero paired IDs yield exit `2`
+without paired rates.
 
 ## Lessons learned (short version)
 

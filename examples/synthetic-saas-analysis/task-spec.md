@@ -38,7 +38,10 @@ Predicted failure modes:
 
 - [x] Judge assets carry `_judge` suffix; packaging excludes `*_judge*`
 - [x] Gold values (4,817,500 / 5.97 pp) grepped across agent bundle — absent
-- [x] Every tolerance spec exercised with one PASS and one FAIL case
-  (`answers_demo.jsonl`; third line demonstrates a FAIL: 5,100,000 is 5.9% off,
-  outside the 2% band)
-- [x] Whole package validated with `python tools/playbook_check.py examples/synthetic-saas-analysis`
+- [x] `answers_demo.jsonl` demonstrates a pass for both T1 and T2. Its third
+  answer, 5,100,000 USD, fails T1 because it exceeds the reference by 5.9%,
+  outside the 2% band. To exercise T2 outside its band, run
+  `python3 tools/tolerance_check.py --expected 5.97 --spec '{"type":"points","value":0.5}' --answer 6.48`
+  from the repository root (expected exit status `1`).
+- [x] Whole package validated from the repository root with
+  `python3 tools/playbook_check.py examples/synthetic-saas-analysis`

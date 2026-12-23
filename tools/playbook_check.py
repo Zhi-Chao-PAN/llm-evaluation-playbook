@@ -26,7 +26,6 @@ Usage:
 """
 
 import argparse
-import json
 import re
 import sys
 from pathlib import Path
@@ -34,6 +33,7 @@ from pathlib import Path
 TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 import rubric_lint  # noqa: E402
+import tolerance_check  # noqa: E402
 
 
 # ---------------------------------------------------------------- parsing
@@ -43,17 +43,17 @@ def load_tolerance_specs(path: Path):
     text = path.read_text(encoding="utf-8").strip()
     errors, items = [], []
     try:
-        data = json.loads(text)
+        data = tolerance_check.load_numeric_json(text)
         items = data if isinstance(data, list) else [data]
-    except json.JSONDecodeError:
+    except ValueError:
         for lineno, line in enumerate(text.splitlines(), 1):
             line = line.strip()
             # JSON-lines files may carry `#` comment lines.
             if not line or line.startswith("#"):
                 continue
             try:
-                items.append(json.loads(line))
-            except json.JSONDecodeError as e:
+                items.append(tolerance_check.load_numeric_json(line))
+            except ValueError as e:
                 errors.append(f"{path.name}:{lineno}: invalid JSON ({e})")
     specs = []
     for i, item in enumerate(items):
@@ -189,7 +189,6 @@ def check_package(pkg: Path):
 
 def _validate_spec(item: dict):
     """Structural check of one tolerance spec entry (reuses tolerance_check)."""
-    import tolerance_check
     return tolerance_check.spec_problems(item.get("spec"))
 
 

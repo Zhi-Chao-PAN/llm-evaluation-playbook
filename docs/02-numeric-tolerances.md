@@ -12,6 +12,12 @@ When the correct answer is a number, "the model got it right" must mean "the num
 | `interval` | explicit `[low, high]` | Method variance known in advance | `{"type":"interval","low":118,"high":126}` |
 | `set` | exact set match | Labels, tickers, line items | `{"type":"set","values":["A","C"]}` |
 
+The `absolute`, `relative`, `points`, and `interval` bands include both
+endpoints. For an expected value of `0.3` and a tolerance of `0.1` percentage
+points, the accepted range is `[0.2, 0.4]`. An answer of `0.4` (also written
+`4e-1`) passes at the upper bound. An answer of `0.40000000000000001` exceeds
+the bound and fails.
+
 ## The `pp` ≠ `%` trap
 
 If the correct answer is "unemployment rose **by 2 percentage points**" (from 4% to 6%), an answer saying "rose by **50%**" is arithmetically true and completely wrong. Same family of trap: "2x increase" vs "increased to 2x". When a task involves rates, write the unit into the hard constraint and the tolerance spec separately.
