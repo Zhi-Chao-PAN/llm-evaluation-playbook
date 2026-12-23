@@ -1,0 +1,2 @@
+{"batch": "824482a29f32b618c311cfff64daf18d353d931cfeea1eb0354d7744c1cf0e4f", "id": "T2-churn-impact-pp", "A": "5.8", "B": "6.48", "choice": "unclear", "note": "Check the churn denominator before choosing between 5.8 and 6.48 pp."}
+{"batch": "824482a29f32b618c311cfff64daf18d353d931cfeea1eb0354d7744c1cf0e4f", "id": "T1-next-quarter-mrr", "A": "4830000", "B": "5100000", "choice": "A", "note": "A projects 4.83M USD, consistent with the cohort bridge."}

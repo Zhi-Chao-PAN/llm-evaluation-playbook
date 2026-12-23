@@ -4,6 +4,23 @@ All notable changes to this project are documented here. Format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versioning follows
 [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+### Added
+
+- Audit two answer-only runs against a frozen manifest with `tools/audit_runs.py`.
+  Inspect coverage, paired scores and regressions by group, export a reproducible
+  blind review queue and import evidence notes without changing numeric verdicts.
+- Compare existing scored JSONL files by ID using `tolerance_check.py --compare`.
+- Replay the [synthetic SaaS review](docs/08-run-audit.md) with the standard library.
+
+### Fixed
+
+- Keep decimal precision at inclusive tolerance boundaries. Check finite operands,
+  bound ordering, duplicate JSON fields and relative overflow before scoring.
+- Separate definitions and invalid records from scored batch denominators.
+  Invalid rows take precedence over failed answers in the exit status.
+
 ## [0.2.0] - 2026-09-11
 
 ### Added

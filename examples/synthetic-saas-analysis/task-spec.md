@@ -21,6 +21,9 @@ A junior analyst at a (fictional) SaaS company asks for help building next quart
 | reference_answer_judge.md | gold bridge + method chain |
 | rubric_judge.md | three-tier rubric (this folder) |
 | tolerances_judge.json | numeric bands |
+| baseline_judge.jsonl | synthetic answers from the baseline |
+| candidate_judge.jsonl | synthetic answers with one regression and one improvement |
+| reviews_judge.jsonl | completed synthetic review for the audit demo with seed `qa` |
 
 ## Turn plan
 

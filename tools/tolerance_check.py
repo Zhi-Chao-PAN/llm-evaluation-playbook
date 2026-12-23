@@ -38,6 +38,7 @@ import sys
 from collections import Counter
 from decimal import (MAX_EMAX, MAX_PREC, MIN_EMIN, ROUND_FLOOR, ROUND_UP,
                      Context, Decimal, InvalidOperation, Underflow)
+from pathlib import Path
 from typing import NamedTuple
 
 VALID_TYPES = {"absolute", "relative", "points", "interval", "set"}
@@ -50,12 +51,60 @@ REQUIRED_KEYS = {
 }
 
 
+def _unique_object(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _invalid_constant(token):
+    raise ValueError(f"{token} is not a JSON number")
+
+
 def load_numeric_json(text):
     """Keep the decimal digits of JSON fractions and scientific notation."""
     try:
-        return json.loads(text, parse_float=Decimal)
+        return json.loads(text, parse_float=Decimal, object_pairs_hook=_unique_object,
+                          parse_constant=_invalid_constant)
+    except RecursionError as e:
+        raise ValueError("JSON nesting is too deep") from e
     except InvalidOperation as e:
         raise ValueError("decimal exponent is out of range") from e
+
+
+def load_tolerance_specs(path: Path):
+    """Tolerances may be a JSON array or JSON-lines; return (specs, errors)."""
+    text = path.read_text(encoding="utf-8")
+    errors, items = [], []
+    try:
+        data = load_numeric_json(text)
+        items = data if isinstance(data, list) else [data]
+    except ValueError as error:
+        if text.lstrip().startswith("["):
+            return [], [f"{path.name}: invalid JSON array ({error})"]
+        for lineno, line in enumerate(text.splitlines(), 1):
+            line = line.strip()
+            # JSON-lines files may carry `#` comment lines.
+            if not line or line.startswith("#"):
+                continue
+            try:
+                items.append(load_numeric_json(line))
+            except ValueError as e:
+                errors.append(f"{path.name}:{lineno}: invalid JSON ({e})")
+    specs = []
+    for i, item in enumerate(items):
+        if isinstance(item, dict):
+            specs.append(item)
+        else:
+            errors.append(f"{path.name}: spec #{i} is not an object")
+    return specs, errors
+
+
+def valid_id(sid):
+    return type(sid) is int or (isinstance(sid, str) and bool(sid.strip()))
 
 
 def _decimal(value):
@@ -122,24 +171,33 @@ def _distance(left, right, bound=Decimal(0)):
     return distance
 
 
-def check_one(expected, spec: dict, answer) -> dict:
-    """Return the verdict, an approximate float distance and the band description."""
+def validate_rule(expected, spec):
+    """Check a rule even without answers. Return normalized gold and relative limit."""
     problems = spec_problems(spec)
     if problems:
         raise ValueError("; ".join(problems))
     expected = _parse_number(expected, "expected")
+    limit = None
+    if spec["type"] == "relative":
+        # At Decimal's smallest quantum all possible differences are
+        # multiples of that quantum, so round the inclusive bound down.
+        ctx = Context(prec=MAX_PREC, Emin=MIN_EMIN, Emax=MAX_EMAX, rounding=ROUND_FLOOR)
+        limit = ctx.multiply(_decimal(spec["value"]), expected.copy_abs())
+        if not math.isfinite(limit):
+            raise ValueError("relative tolerance produces an out-of-range bound")
+    return expected, limit
+
+
+def check_one(expected, spec: dict, answer) -> dict:
+    """Return the verdict, an approximate float distance and the band description."""
+    expected, relative_limit = validate_rule(expected, spec)
     answer = _parse_number(answer, "answer")
     t = spec.get("type")
     if t in {"absolute", "relative", "points"}:
         limit = _decimal(spec["value"])
         band = f"|{expected} - {answer}| <= {limit}"
         if t == "relative":
-            # At Decimal's smallest quantum all possible differences are
-            # multiples of that quantum, so round the inclusive bound down.
-            ctx = Context(prec=MAX_PREC, Emin=MIN_EMIN, Emax=MAX_EMAX, rounding=ROUND_FLOOR)
-            limit = ctx.multiply(limit, expected.copy_abs())
-            if not math.isfinite(limit):
-                raise ValueError("relative tolerance produces an out-of-range bound")
+            limit = relative_limit
             band += f"*|{expected}| ({limit})"
         elif t == "points":
             band += " pp"
@@ -176,12 +234,16 @@ def _parse_number(value, name: str) -> Decimal:
 
 def _score_row(item):
     expected = _parse_number(item["expected"], "expected")
-    problems = spec_problems(item.get("spec"))
+    spec = item.get("spec")
+    if item.get("answer") is None:
+        try:
+            validate_rule(expected, spec)
+        except ValueError as e:
+            return "BAD-SPEC", str(e)
+        return "SPEC-OK", f"type={spec['type']} (definition only, no answer)"
+    problems = spec_problems(spec)
     if problems:
         return "BAD-SPEC", "; ".join(problems)
-    spec = item["spec"]
-    if item.get("answer") is None:
-        return "SPEC-OK", f"type={spec['type']} (definition only, no answer)"
     result = check_one(expected, spec, item["answer"])
     return ("PASS" if result["pass"] else "FAIL"), result["band"]
 
@@ -227,7 +289,7 @@ def _read_comparison_file(path):
             if status in {"BAD-SPEC", "ERROR"}:
                 raise ValueError(f"{location}: {status}: {detail}")
             sid = item.get("id")
-            if type(sid) is not int and not (isinstance(sid, str) and sid.strip()):
+            if not valid_id(sid):
                 raise ValueError(f"{location}: supply a non-empty string or integer id")
             if sid in samples:
                 raise ValueError(f"{location}: duplicate id {json.dumps(sid)}. "
@@ -318,14 +380,9 @@ def main(argv=None) -> int:
     try:
         expected = _parse_number(args.expected, "--expected")
         spec = load_numeric_json(args.spec)
+        validate_rule(expected, spec)
     except ValueError as e:
         print(f"error: {e}", file=sys.stderr)
-        return 2
-
-    problems = spec_problems(spec)
-    if problems:
-        for p in problems:
-            print(f"error: {p}", file=sys.stderr)
         return 2
 
     # Spec-validation mode: no answer given, structure check only.

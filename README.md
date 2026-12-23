@@ -18,7 +18,7 @@ Most evaluation tasks fail for boring, preventable reasons:
 | Multi-turn drift | Turn-3 scores are noise | Prior-turn outputs never frozen, so later turns have no stable baseline |
 | Feedback soup | 20k feedback items, 60% unusable | No validity taxonomy, no spot-check process |
 
-Each chapter in [`docs/`](docs/) attacks one of these with concrete patterns, and [`tools/`](tools/) turns the two highest-leverage patterns into runnable checks.
+Each chapter in [`docs/`](docs/) attacks one of these with concrete patterns, and [`tools/`](tools/) turns these patterns into runnable checks.
 
 ## Core principles
 
@@ -39,6 +39,7 @@ docs/
   05-feedback-quality.md       Validity taxonomy + process for 10k+ item/month feedback
   06-long-horizon-agents.md    Checkpoint rubrics for long-running agent tasks
   07-llm-as-judge.md           Tiered arbitration, judge failure modes, calibration
+  08-run-audit.md              Frozen judge rules, regression gate and blind review
 templates/
   task-spec-template.md        Fillable task specification
   rubric-template.md           Fillable three-tier rubric
@@ -47,6 +48,7 @@ tools/
   playbook_check.py            One-shot validator for a whole task package
   rubric_lint.py               Flags vague, unscoreable language in rubrics
   tolerance_check.py           Validates numeric answers against tolerance specs
+  audit_runs.py                Audit answer-only runs and replay human reviews
   test_tools.py                Regression tests for the tools and shipped example
 examples/
   synthetic-saas-analysis/     A fictional end-to-end package: spec, rubric,
@@ -149,6 +151,23 @@ appears in both lists.
 A valid comparison exits `0` even when answers fail. Duplicate IDs, invalid
 input, conflicting scoring conditions, or zero paired IDs yield exit `2`
 without paired rates.
+
+### Catch regressions and missing questions
+
+For release checks, freeze one judge manifest and collect two files with
+only `id` and `answer`. The manifest includes questions omitted from both
+runs. This example has identical 1/2 pass rates and one regression, so the
+command exits **1**.
+
+```bash
+example=examples/synthetic-saas-analysis
+python3 tools/audit_runs.py "$example/tolerances_judge.json" \
+  "$example/baseline_judge.jsonl" "$example/candidate_judge.jsonl" --seed qa
+```
+
+Add `--format json` for a report by group and ID, or `--format review` to
+export a blind A/B queue. Follow the [audit walkthrough](docs/08-run-audit.md)
+to replay a completed review, inspect disagreements and use the gate in CI.
 
 ## Lessons learned (short version)
 

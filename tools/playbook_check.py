@@ -34,35 +34,10 @@ TOOLS_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(TOOLS_DIR))
 import rubric_lint  # noqa: E402
 import tolerance_check  # noqa: E402
+from tolerance_check import load_tolerance_specs  # noqa: E402
 
 
 # ---------------------------------------------------------------- parsing
-
-def load_tolerance_specs(path: Path):
-    """Tolerances may be a JSON array or JSON-lines; return (specs, errors)."""
-    text = path.read_text(encoding="utf-8").strip()
-    errors, items = [], []
-    try:
-        data = tolerance_check.load_numeric_json(text)
-        items = data if isinstance(data, list) else [data]
-    except ValueError:
-        for lineno, line in enumerate(text.splitlines(), 1):
-            line = line.strip()
-            # JSON-lines files may carry `#` comment lines.
-            if not line or line.startswith("#"):
-                continue
-            try:
-                items.append(tolerance_check.load_numeric_json(line))
-            except ValueError as e:
-                errors.append(f"{path.name}:{lineno}: invalid JSON ({e})")
-    specs = []
-    for i, item in enumerate(items):
-        if isinstance(item, dict):
-            specs.append(item)
-        else:
-            errors.append(f"{path.name}: spec #{i} is not an object")
-    return specs, errors
-
 
 def parse_rubric(text: str):
     """Return (declared_weight_total, tier2_weights, tolerance_ids_referenced)."""
@@ -153,9 +128,14 @@ def check_package(pkg: Path):
     if tol_path is not None:
         specs, load_errors = load_tolerance_specs(tol_path)
         errors += load_errors
+        if not specs and not load_errors:
+            errors.append(f"{tol_path.name}: no definitions")
         spec_ids = set()
         for item in specs:
-            sid = item.get("id", "?")
+            sid = item.get("id")
+            if not isinstance(sid, str) or not sid.strip():
+                errors.append(f"{tol_path.name}: supply a non-empty string spec id")
+                continue
             if sid in spec_ids:
                 errors.append(f"{tol_path.name}: duplicate spec id '{sid}'")
             spec_ids.add(sid)
@@ -188,8 +168,11 @@ def check_package(pkg: Path):
 
 
 def _validate_spec(item: dict):
-    """Structural check of one tolerance spec entry (reuses tolerance_check)."""
-    return tolerance_check.spec_problems(item.get("spec"))
+    try:
+        tolerance_check.validate_rule(item.get("expected"), item.get("spec"))
+    except ValueError as error:
+        return [str(error)]
+    return []
 
 
 def main(argv=None) -> int:
@@ -203,7 +186,11 @@ def main(argv=None) -> int:
         print(f"error: not a directory: {args.package}", file=sys.stderr)
         return 2
 
-    errors, warnings = check_package(args.package)
+    try:
+        errors, warnings = check_package(args.package)
+    except (OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     for w in warnings:
         print(f"WARN  {w}")
     for e in errors:

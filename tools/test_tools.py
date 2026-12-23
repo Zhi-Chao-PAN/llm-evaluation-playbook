@@ -272,6 +272,21 @@ class ToleranceCheckTests(unittest.TestCase):
         self.assertIn("Invalid records: 0", result.stdout.splitlines())
         self.assertEqual(result.stdout.splitlines()[-1], "No answers scored")
 
+    def test_invalid_definitions_in_single_and_batch_modes(self):
+        for definition in (
+            '{"id":"T1","expected":1e308,"spec":{"type":"relative","value":10}}',
+            '{"id":"T1","expected":true,"spec":{"type":"absolute","value":0}}',
+            '{"id":"T1","expected":1,"spec":{"type":"points","value":-1,"value":0}}',
+        ):
+            with self.subTest(definition=definition):
+                result = run_tool("tolerance_check.py", "--batch", stdin=definition)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn("Invalid records: 1", result.stdout)
+        result = run_tool("tolerance_check.py", "--expected", "1e308",
+                          "--spec", '{"type":"relative","value":10}')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("out-of-range", result.stderr)
+
     def test_invalid_definitions_have_no_answer_score(self):
         specs = {
             "negative": {"type": "relative", "value": -1},
@@ -381,6 +396,149 @@ class ToleranceCompareTests(unittest.TestCase):
                 self.assertNotRegex(result.stdout, r"\d+/\d+ passed")
 
 
+class AuditRunsTests(unittest.TestCase):
+    def setUp(self):
+        td = tempfile.TemporaryDirectory()
+        self.addCleanup(td.cleanup)
+        self.paths = [Path(td.name) / n for n in ("rules.json", "left.jsonl", "right.jsonl")]
+        self.rules, self.left, self.right = self.paths
+        self.reviews = Path(td.name) / "reviews.jsonl"
+
+    @staticmethod
+    def write(path, rows):
+        path.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
+
+    @staticmethod
+    def rule(sid, group="default"):
+        return {"id": sid, "expected": 1, "spec": {"type": "absolute", "value": 0},
+                "group": group}
+
+    def audit(self, *opts, code=0, fmt="json"):
+        result = run_tool("audit_runs.py", *map(str, self.paths), "--format", fmt, *opts)
+        self.assertEqual(result.returncode, code, result.stderr + result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+        if code == 2:
+            self.assertEqual(result.stdout, "")
+            return result.stderr
+        if fmt == "review":
+            return [json.loads(line) for line in result.stdout.splitlines()]
+        return json.loads(result.stdout) if fmt == "json" else result.stdout
+
+    def example(self):
+        self.paths = [EXAMPLE_PACKAGE / n for n in
+                      ("tolerances_judge.json", "baseline_judge.jsonl", "candidate_judge.jsonl")]
+
+    def test_example_equal_rates_still_fail_regression_gate(self):
+        self.example()
+        result = self.audit("--seed", "qa", code=1)
+        summary = result["summary"]
+        self.assertEqual(summary["baseline_paired_pass"], summary["candidate_paired_pass"])
+        self.assertEqual((summary["improvement"], summary["regression"]), (1, 1))
+        self.assertFalse(result["gate_passed"])
+        self.assertIn("96350.00", result["cases"][0]["candidate"]["band"])
+        reviewed = self.audit("--seed", "qa", "--reviews",
+                              str(EXAMPLE_PACKAGE / "reviews_judge.jsonl"), code=1)
+        self.assertEqual(result["summary"], reviewed["summary"])
+        self.assertEqual(reviewed["reviews"], {"baseline": 1, "candidate": 0, "tie": 0,
+                                             "unclear": 1, "follow_up": 1})
+        self.assertIn("regressions 1", self.audit(code=1, fmt="text"))
+
+    def test_missing_from_both_and_unpaired_groups(self):
+        self.write(self.rules, [self.rule(1), self.rule("1"), self.rule("gap", "empty")])
+        self.write(self.left, [{"id": 1, "answer": 1}, {"id": "1", "answer": 1}])
+        self.write(self.right, [{"id": 1, "answer": None}, {"id": "1", "answer": 1}])
+        report = self.audit("--spot-check", "0", code=1)
+        counts = report["summary"]
+        self.assertEqual((counts["paired"], counts["incomplete"], counts["total"]), (1, 2, 3))
+        self.assertEqual((counts["baseline_missing"], counts["candidate_missing"]), (1, 2))
+        self.assertEqual(report["groups"]["empty"]["paired"], 0)
+        queue = self.audit("--spot-check", "0", fmt="review")
+        self.assertEqual({row["id"] for row in queue}, {1, "gap"})
+        self.right.write_bytes(b"")
+        text = self.audit(code=1, fmt="text")
+        self.assertIn("no paired scores", text)
+        self.assertNotIn("0/0", text)
+
+    def test_stable_controls_per_group_and_no_gold_in_review_export(self):
+        rules = [self.rule(i, "even" if i % 2 == 0 else "odd") for i in range(10)]
+        answers = [{"id": i, "answer": 1 if i else 2} for i in range(10)]
+        self.write(self.rules, rules)
+        self.write(self.left, answers)
+        self.write(self.right, answers)
+        report = self.audit()
+        self.assertTrue(report["gate_passed"])
+        self.assertEqual(report["summary"]["both_fail"], 1)
+        queue = self.audit(fmt="review")
+        self.assertEqual(len(queue), 3)
+        self.assertIn(0, [r["id"] for r in queue])
+        self.assertEqual({r["id"] % 2 for r in queue if r["id"]}, {0, 1})
+        for row in queue:
+            self.assertEqual(set(row), {"batch", "id", "A", "B", "choice", "note"})
+            self.assertEqual(row["batch"], report["batch"])
+            self.assertIsNone(row["choice"])
+        self.rules.write_text(json.dumps(rules[::-1]), encoding="utf-8")
+        self.write(self.right, answers[::-1])
+        self.assertEqual(queue, self.audit(fmt="review"))
+        self.assertEqual(report, self.audit())
+        self.assertEqual(len(self.audit("--spot-check", "100", fmt="review")), 10)
+
+    def test_review_disagreement_and_stale_inputs(self):
+        self.example()
+        queue = self.audit(fmt="review")
+        completed = [dict(row, choice="tie", note="Recompute cohort totals.") for row in queue]
+        opts = ("--reviews", str(self.reviews))
+        self.write(self.reviews, completed[::-1])
+        report = self.audit(*opts, code=1)
+        self.assertEqual(report["reviews"]["follow_up"], 2)
+        self.assertIn("FOLLOW UP", self.audit(*opts, code=1, fmt="text"))
+        self.assertIn("different batch", self.audit(*opts, "--seed", "changed", code=2))
+        for invalid in (completed[:1], completed * 2, queue,
+                        [dict(completed[0], id="unknown")]):
+            self.write(self.reviews, invalid)
+            self.audit(*opts, code=2)
+        for change in ({"note": " "}, {"choice": "pass"}, {"A": "9"}, {"batch": "stale"}):
+            self.write(self.reviews, [dict(completed[0], **change), completed[1]])
+            self.audit(*opts, code=2)
+
+    def test_frozen_rules_reject_answer_overrides_and_invalid_rows(self):
+        self.write(self.rules, [self.rule("q")])
+        self.write(self.left, [{"id": "q", "answer": 1}])
+        valid = '{"id":"q","answer":1}'
+        for line in ('{"id":"q","answer":1,"expected":2}', '{"id":"q","answer":1,"spec":{}}',
+                     '{"id":"q","answer":false}', '{"id":"q","answer":1,"answer":2}',
+                     '{"id":"q","answer":NaN}', '{"id":"unknown","answer":1}',
+                     '{"id":"q"}', "null", valid + "\n" + valid, "{broken"):
+            with self.subTest(line=line):
+                self.right.write_text("# header\n" + line, encoding="utf-8")
+                self.assertIn("right.jsonl:", self.audit(code=2, fmt="review"))
+        self.right.write_bytes(b"\xff")
+        self.audit(code=2)
+        self.audit(code=2, fmt="review")
+        self.audit("--spot-check", "-1", code=2)
+
+    def test_invalid_rules_even_when_neither_run_answers(self):
+        self.left.write_bytes(b"")
+        self.right.write_bytes(b"")
+        rule = self.rule("q")
+        for invalid in ([], [rule, rule], [self.rule(True)], [self.rule("")], [self.rule("q", "")],
+                        [dict(rule, answer=2)], [dict(rule, expected=None)],
+                        [dict(rule, spec={"type": "set", "values": ["A"]})],
+                        [dict(rule, expected=1e308, spec={"type": "relative", "value": 10})]):
+            self.write(self.rules, invalid)
+            self.audit(code=2)
+
+    def test_review_preserves_precision_and_detects_rule_change(self):
+        self.rules.write_text('{"id":"q","expected":0.3,"spec":{"type":"points","value":0.1}}')
+        self.left.write_text('{"id":"q","answer":0.40000000000000001}')
+        self.right.write_text('{"id":"q","answer":0.4}')
+        row, = self.audit(fmt="review")
+        self.assertEqual({row["A"], row["B"]}, {"0.40000000000000001", "0.4"})
+        self.assertEqual(self.audit()["summary"]["improvement"], 1)
+        self.write(self.reviews, [dict(row, choice="B", note="Rechecked the boundary.")])
+        self.rules.write_text('{"id":"q","expected":0.3,"spec":{"type":"absolute","value":0.1}}')
+        self.assertIn("different batch", self.audit("--reviews", str(self.reviews), code=2))
+
+
 class PlaybookCheckTests(unittest.TestCase):
     def test_reversed_decimal_interval_in_package(self):
         with tempfile.TemporaryDirectory() as td:
@@ -394,6 +552,21 @@ class PlaybookCheckTests(unittest.TestCase):
                     result = run_tool("playbook_check.py", str(pkg))
                     self.assertEqual(result.returncode, 1, result.stdout)
                     self.assertIn("tolerances.json:T1: interval low must not exceed high", result.stdout)
+
+    def test_rejects_empty_or_unusable_rule_manifests(self):
+        with tempfile.TemporaryDirectory() as td:
+            pkg = Path(td)
+            (pkg / "task-spec.md").write_text("# Task\n", encoding="utf-8")
+            (pkg / "rubric.md").write_text("# Rubric\n", encoding="utf-8")
+            rule = {"id": "T1", "expected": 1, "spec": {"type": "points", "value": 1}}
+            for rows in ([], [dict(rule, id=[])], [dict(rule, expected=False)],
+                         [dict(rule, expected=1e308, spec={"type": "relative", "value": 10})]):
+                with self.subTest(rows=rows):
+                    (pkg / "tolerances.json").write_text(json.dumps(rows), encoding="utf-8")
+                    result = run_tool("playbook_check.py", str(pkg))
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assertIn("ERROR", result.stdout)
+                    self.assertNotIn("Traceback", result.stderr)
 
     def test_example_package_valid(self):
         r = run_tool("playbook_check.py", str(EXAMPLE_PACKAGE))
@@ -469,6 +642,7 @@ class RubricLintTests(unittest.TestCase):
         with tempfile.NamedTemporaryFile("w", suffix=".md", delete=False, encoding="utf-8") as f:
             f.write(text)
             path = f.name
+        self.addCleanup(Path(path).unlink)
         return run_tool("rubric_lint.py", path)
 
     def test_vague_terms_flagged(self):
